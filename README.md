@@ -50,6 +50,64 @@ npm run typecheck
 hashing, every RBAC rule, pagination maths, both aggregations, and that **exactly** the declared
 indexes exist with no `COLLSCAN` in any plan.
 
+## Deploying to Vercel
+
+The app runs both as a long-lived server (`npm start`, any container host) and as a Vercel
+Function. `src/index.ts` binds a port for the former; `src/serverless.ts` is the entry for the
+latter, and `api/index.js` is the file Vercel discovers. `npm run vercel-build` compiles `src/`
+to `dist/` before the function is bundled, so both paths run identical compiled output.
+
+**1. Import the repo** at vercel.com. No framework preset — `vercel.json` supplies the routing.
+
+**2. Set the environment variables** (Project Settings → Environment Variables):
+
+| Variable | Value |
+| --- | --- |
+| `MONGO_URI` | the Atlas connection string, database name included |
+| `JWT_SECRET` | a long random string — **not** the one from `.env.example` |
+| `CORS_ORIGIN` | the deployed frontend URL, e.g. `https://<project>.vercel.app` |
+
+All three are **required in production**: `config/env.ts` refuses the development fallbacks when
+`NODE_ENV=production`, so a missing secret fails the boot instead of silently signing tokens with
+a value that is public in this repository.
+
+**3. Atlas Network Access** — serverless platforms have no fixed egress IP, so the allowlist has
+to be `0.0.0.0/0`. The IP allowlist stops being a control at that point; JWT and bcrypt are the
+perimeter.
+
+**4. Create the indexes once**, pointing at the same cluster. `autoIndex` is off in production, so
+nothing builds them implicitly:
+
+```bash
+MONGO_URI='<the same Atlas string>' NODE_ENV=production npm run indexes
+```
+
+**5. Point the frontend at it.** The client requests a relative `/api/...`, which only reaches the
+backend through the Vite dev proxy. Deployed on its own domain it needs the absolute API URL.
+
+### What changes under serverless
+
+- **The connection is cached** on `globalThis` (`db/connect.ts`) and reused by every request a warm
+  instance handles, with `maxPoolSize: 1`. Concurrency comes from more instances, so a large pool
+  per instance is exactly what exhausts an Atlas M0's 500-connection cap.
+- **The auth rate limiter counts in MongoDB** (`middleware/rateLimitStore.ts`). The default
+  in-memory store gives each instance its own allowance, which turns 20 attempts per 15 minutes
+  into 20 *per instance* — and load creates instances. A TTL index expires each window, and
+  `npm run indexes` builds it.
+- **`trust proxy` is set to 1** when `VERCEL` is present, so the limiter keys on the real client
+  from `X-Forwarded-For` rather than lumping every caller under the proxy's address. One hop, not
+  `true`, so the header cannot be spoofed to dodge the limit.
+- **Timeouts are shortened** to stay inside the function's `maxDuration` (30s in `vercel.json`),
+  so the driver reports a failure rather than the platform killing the request first.
+
+### Known limitations
+
+- **Cold starts** add roughly a second before the first request of an idle period, and bcrypt at
+  cost 12 is a deliberate ~250 ms of CPU on top. Login feels slow on a cold instance.
+- **Vercel's Hobby tier is non-commercial** under their terms.
+- A **long-lived host** (Render, Railway, Fly) suits this architecture with no code changes and
+  none of the above caveats. The serverless path is additive, not a replacement.
+
 ## Roles
 
 | Capability | User | Admin |
@@ -100,15 +158,19 @@ indexes exist with no `COLLSCAN` in any plan.
 ```
 src/
   config/env.ts            validated environment
-  db/connect.ts            mongoose connection
+  db/connect.ts            mongoose connection, cached for serverless reuse
+  index.ts                 long-lived server entry (npm start)
+  serverless.ts            Vercel Function entry
   models/                  User, Note, Post — all indexes via schema.index()
-  middleware/              authenticate, authorize, Zod validate, error handler
+  middleware/              authenticate, authorize, Zod validate, error handler,
+                           MongoDB-backed rate limit store
   controllers/             auth, note, user (incl. both aggregations), post
   routes/                  route wiring
   scripts/                 seed, explain, smoke, indexes
-docs/
-  API.md                   endpoint reference
-  INDEXES.md               indexing strategy
+api/index.js               the file Vercel discovers; loads dist/serverless.js
+public/index.html          placeholder page at the deployment root
+vercel.json                routing, build env, function limits
+docs/                      API.md, INDEXES.md (untracked — local reference)
 ```
 
 ## Stack

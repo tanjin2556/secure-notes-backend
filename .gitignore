@@ -1,6 +1,7 @@
 node_modules/
 dist/
 build/
+.vercel/
 
 # Secrets — .env.example is the tracked template
 .env

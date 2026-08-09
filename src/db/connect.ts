@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { env, isProd } from '../config/env.js';
+import { env, isProd, isServerless } from '../config/env.js';
 
 /** Hides the credentials before a URI is ever written to a log. */
 export function redactUri(uri: string): string {
@@ -13,7 +13,7 @@ function explainConnectionError(error: unknown): string | undefined {
     return 'Atlas rejected the credentials. Check the database user and password in MONGO_URI (special characters must be percent-encoded, e.g. @ -> %40).';
   }
   if (/IP that isn.t whitelisted|not allowed to connect|ETIMEDOUT|ServerSelectionError/i.test(message)) {
-    return 'Could not reach the cluster. In Atlas, add your current IP under Network Access, and confirm the cluster is not paused.';
+    return 'Could not reach the cluster. In Atlas, add your current IP under Network Access, and confirm the cluster is not paused. Serverless platforms have no fixed egress IP, so a deployed API needs 0.0.0.0/0.';
   }
   if (/ENOTFOUND|querySrv/i.test(message)) {
     return 'The cluster hostname did not resolve. Check the mongodb+srv:// host in MONGO_URI.';
@@ -21,7 +21,57 @@ function explainConnectionError(error: unknown): string | undefined {
   return undefined;
 }
 
-export async function connectDatabase(): Promise<typeof mongoose> {
+/* -------------------------------------------------------------------------- */
+/*  Connection cache                                                           */
+/* -------------------------------------------------------------------------- */
+
+type ConnectionCache = {
+  conn: typeof mongoose | null;
+  promise: Promise<typeof mongoose> | null;
+};
+
+// A warm serverless instance handles many requests, so the connection must be
+// opened once and reused. The cache lives on globalThis rather than in module
+// scope because a bundler may evaluate this module more than once; without it
+// every invocation opens a fresh pool and an Atlas M0 (500 connections) is
+// exhausted long before the traffic justifies it.
+const globalWithCache = globalThis as typeof globalThis & {
+  __secureNotesMongoose?: ConnectionCache;
+};
+
+const cache: ConnectionCache = (globalWithCache.__secureNotesMongoose ??= {
+  conn: null,
+  promise: null,
+});
+
+function connectionOptions(): mongoose.ConnectOptions {
+  if (isServerless) {
+    return {
+      // Concurrency comes from more instances, not a bigger pool per instance,
+      // so a single socket each is what keeps the cluster's cap in reach.
+      maxPoolSize: 1,
+      // The handler awaits the connection before serving, so buffering could
+      // only ever hide a dead socket until the function hits its time limit.
+      bufferCommands: false,
+      // Both must stay comfortably under the function's maxDuration, otherwise
+      // the platform kills the request before the driver reports anything.
+      serverSelectionTimeoutMS: 8000,
+      socketTimeoutMS: 20000,
+      retryWrites: true,
+    };
+  }
+
+  return {
+    // Atlas clusters (especially free-tier ones waking up) need more headroom
+    // than a local server for the initial handshake.
+    serverSelectionTimeoutMS: 15000,
+    // Fail fast on a dead socket instead of hanging a request forever.
+    socketTimeoutMS: 45000,
+    retryWrites: true,
+  };
+}
+
+async function openConnection(): Promise<typeof mongoose> {
   mongoose.set('strictQuery', true);
 
   // In development Mongoose builds the schema.index() definitions on startup.
@@ -29,15 +79,7 @@ export async function connectDatabase(): Promise<typeof mongoose> {
   mongoose.set('autoIndex', !isProd);
 
   try {
-    const connection = await mongoose.connect(env.mongoUri, {
-      // Atlas clusters (especially free-tier ones waking up) need more headroom
-      // than a local server for the initial handshake.
-      serverSelectionTimeoutMS: 15000,
-      // Fail fast on a dead socket instead of hanging a request forever.
-      socketTimeoutMS: 45000,
-      retryWrites: true,
-    });
-
+    const connection = await mongoose.connect(env.mongoUri, connectionOptions());
     console.log(
       `[db] connected to "${connection.connection.name}" at ${redactUri(env.mongoUri)}`,
     );
@@ -50,6 +92,28 @@ export async function connectDatabase(): Promise<typeof mongoose> {
   }
 }
 
+/**
+ * Opens the connection, or hands back the one this instance already holds.
+ * Safe to call on every request: only the first call does any work.
+ */
+export async function connectDatabase(): Promise<typeof mongoose> {
+  if (cache.conn) return cache.conn;
+
+  if (!cache.promise) {
+    cache.promise = openConnection().catch((error) => {
+      // A rejected promise must never be cached, or one failed cold start
+      // would poison every later request handled by this instance.
+      cache.promise = null;
+      throw error;
+    });
+  }
+
+  cache.conn = await cache.promise;
+  return cache.conn;
+}
+
 export async function disconnectDatabase(): Promise<void> {
+  cache.conn = null;
+  cache.promise = null;
   await mongoose.disconnect();
 }

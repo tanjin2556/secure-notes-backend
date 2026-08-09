@@ -15,11 +15,15 @@ import { connectDatabase, disconnectDatabase } from '../db/connect.js';
 import { User } from '../models/User.js';
 import { Note } from '../models/Note.js';
 import { Post } from '../models/Post.js';
+import { RateLimitHit } from '../middleware/rateLimitStore.js';
 
 async function main(): Promise<void> {
   await connectDatabase();
 
-  for (const model of [User, Note, Post]) {
+  // RateLimitHit is included because its TTL index is what stops the auth
+  // counter collection growing without bound — with autoIndex off in
+  // production, nothing else would ever create it.
+  for (const model of [User, Note, Post, RateLimitHit]) {
     const dropped = await model.syncIndexes();
     const indexes = await model.collection.indexes();
     console.log(`\n${model.collection.name}`);

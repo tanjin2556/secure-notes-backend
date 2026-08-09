@@ -15,6 +15,7 @@ import { createApp } from '../app.js';
 import { User } from '../models/User.js';
 import { Note } from '../models/Note.js';
 import { Post } from '../models/Post.js';
+import { MongoRateLimitStore, RateLimitHit } from '../middleware/rateLimitStore.js';
 
 let passed = 0;
 const failures: string[] = [];
@@ -445,6 +446,55 @@ async function main(): Promise<void> {
     );
     assert.ok(plan.includes('posts_by_author_created'), plan);
     assert.ok(!plan.includes('"SORT"'), plan);
+  });
+
+  console.log('\n[rate limiting]');
+
+  // Exercised directly rather than over HTTP: driving the limiter to its
+  // threshold through /auth/login would spend the window the rest of the suite
+  // relies on. What matters here is that the counter lives in the database, so
+  // separate serverless instances share it.
+  await check('the store counts across independent instances', async () => {
+    const key = '203.0.113.7';
+    const first = new MongoRateLimitStore('smoke');
+    const second = new MongoRateLimitStore('smoke');
+    for (const store of [first, second]) {
+      store.init({ windowMs: 15 * 60 * 1000 } as never);
+    }
+
+    assert.equal((await first.increment(key)).totalHits, 1);
+    // A different instance, and therefore different process memory, continues
+    // the same count — the property an in-memory store cannot provide.
+    assert.equal((await second.increment(key)).totalHits, 2);
+    assert.equal((await first.increment(key)).totalHits, 3);
+
+    assert.equal((await second.get(key))?.totalHits, 3);
+    await second.decrement(key);
+    assert.equal((await first.get(key))?.totalHits, 2);
+
+    await first.resetKey(key);
+    assert.equal(await second.get(key), undefined);
+  });
+
+  await check('an elapsed window starts a fresh count', async () => {
+    const key = '203.0.113.8';
+    const store = new MongoRateLimitStore('smoke');
+    // A window already in the past, so the next increment must not extend it.
+    store.init({ windowMs: -1000 } as never);
+
+    assert.equal((await store.increment(key)).totalHits, 1);
+    assert.equal((await store.increment(key)).totalHits, 1);
+    await store.resetKey(key);
+  });
+
+  await check('the rate limit counter has its TTL index', async () => {
+    await RateLimitHit.syncIndexes();
+    const ttl = (await RateLimitHit.collection.indexes()).find(
+      (i) => i.name === 'rate_limit_ttl',
+    );
+    assert.ok(ttl, 'rate_limit_ttl index is missing');
+    // expireAfterSeconds: 0 means "expire at the date in expiresAt".
+    assert.equal(ttl.expireAfterSeconds, 0);
   });
 
   server.close();

@@ -1,11 +1,19 @@
-import { createApp } from './app.js';
+import express from 'express';
+import { configureApp } from './createApp.js';
 import { connectDatabase, disconnectDatabase } from './db/connect.js';
 import { env } from './config/env.js';
+
+// The Express instance is built here rather than inside createApp() because
+// Vercel's Node entrypoint detection inspects this file for an express import
+// and refuses to boot without one — it does not follow the imports. This file
+// is also deliberately not named app.ts: the detector prefers a compiled
+// app.js over index.js, and would start the app without the connection below.
+const app = configureApp(express());
 
 async function main(): Promise<void> {
   await connectDatabase();
 
-  const server = createApp().listen(env.port, () => {
+  const server = app.listen(env.port, () => {
     console.log(`[api] listening on http://localhost:${env.port} (${env.nodeEnv})`);
   });
 

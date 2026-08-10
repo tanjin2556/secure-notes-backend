@@ -52,12 +52,24 @@ indexes exist with no `COLLSCAN` in any plan.
 
 ## Deploying to Vercel
 
-The app runs both as a long-lived server (`npm start`, any container host) and as a Vercel
-Function. `src/index.ts` binds a port for the former; `src/serverless.ts` is the entry for the
-latter, and `api/index.js` is the file Vercel discovers. `npm run vercel-build` compiles `src/`
-to `dist/` before the function is bundled, so both paths run identical compiled output.
+Live: **https://secure-notes-backend-seven.vercel.app** (client:
+https://secure-notes-frontend-three.vercel.app)
 
-**1. Import the repo** at vercel.com. No framework preset — `vercel.json` supplies the routing.
+Vercel runs Express natively — there is no handler shim. It looks for a server entry point in the
+output directory, so `npm run vercel-build` compiles `src/` to `dist/` and `vercel.json` points
+`outputDirectory` at it. The same `dist/index.js` runs under `npm start`, on a container host, or
+on Vercel; nothing is deployment-specific except the values in the environment.
+
+Two naming constraints come from that detection, both easy to trip over:
+
+- The entry point **must import `express` itself**. Vercel inspects that one file and does not
+  follow its imports, which is why `index.ts` calls `express()` and hands the instance to
+  `configureApp()` instead of just importing a ready-made app.
+- The app factory is `createApp.ts`, **not** `app.ts`. Vercel prefers a compiled `app.js` over
+  `index.js`, so an `app.js` would be booted directly — starting the server without the database
+  connection that `main()` is responsible for.
+
+**1. Import the repo** at vercel.com, or run `vercel deploy --prod` from this directory.
 
 **2. Set the environment variables** (Project Settings → Environment Variables):
 
@@ -66,13 +78,16 @@ to `dist/` before the function is bundled, so both paths run identical compiled 
 | `MONGO_URI` | the Atlas connection string, database name included |
 | `JWT_SECRET` | a long random string — **not** the one from `.env.example` |
 | `CORS_ORIGIN` | the deployed frontend URL, e.g. `https://<project>.vercel.app` |
+| `NODE_ENV` | `production` — set it explicitly rather than trusting the platform default |
 
-All three are **required in production**: `config/env.ts` refuses the development fallbacks when
-`NODE_ENV=production`, so a missing secret fails the boot instead of silently signing tokens with
-a value that is public in this repository.
+The first three are **required in production**: `config/env.ts` refuses the development fallbacks
+when `NODE_ENV=production`, so a missing secret fails the boot instead of silently signing tokens
+with a value that is public in this repository. `NODE_ENV` is what arms that guard and what turns
+`autoIndex` off, so it is worth pinning rather than assuming — `GET /api/health` reports the value
+the running process actually sees.
 
-**3. Atlas Network Access** — serverless platforms have no fixed egress IP, so the allowlist has
-to be `0.0.0.0/0`. The IP allowlist stops being a control at that point; JWT and bcrypt are the
+**3. Atlas Network Access** — a hosting platform has no fixed egress IP, so the allowlist has to be
+`0.0.0.0/0`. The IP allowlist stops being a control at that point; JWT and bcrypt are the
 perimeter.
 
 **4. Create the indexes once**, pointing at the same cluster. `autoIndex` is off in production, so
@@ -82,14 +97,16 @@ nothing builds them implicitly:
 MONGO_URI='<the same Atlas string>' NODE_ENV=production npm run indexes
 ```
 
-**5. Point the frontend at it.** The client requests a relative `/api/...`, which only reaches the
-backend through the Vite dev proxy. Deployed on its own domain it needs the absolute API URL.
+**5. Point the frontend at it** with `VITE_API_URL`. The client requests a relative `/api/...`,
+which only reaches the backend through the Vite dev proxy; on its own domain it needs the absolute
+API origin, and that origin must match `CORS_ORIGIN` here.
 
-### What changes under serverless
+### What the hosted environment changes
 
-- **The connection is cached** on `globalThis` (`db/connect.ts`) and reused by every request a warm
-  instance handles, with `maxPoolSize: 1`. Concurrency comes from more instances, so a large pool
-  per instance is exactly what exhausts an Atlas M0's 500-connection cap.
+- **The connection is cached** on `globalThis` (`db/connect.ts`) and reused for the life of the
+  instance. Fluid Compute serves many concurrent requests from one instance, so the pool is 5 —
+  a pool of 1 would serialise every query behind a single socket, while a large pool across many
+  instances is what exhausts an Atlas M0's 500-connection cap.
 - **The auth rate limiter counts in MongoDB** (`middleware/rateLimitStore.ts`). The default
   in-memory store gives each instance its own allowance, which turns 20 attempts per 15 minutes
   into 20 *per instance* — and load creates instances. A TTL index expires each window, and
@@ -97,16 +114,15 @@ backend through the Vite dev proxy. Deployed on its own domain it needs the abso
 - **`trust proxy` is set to 1** when `VERCEL` is present, so the limiter keys on the real client
   from `X-Forwarded-For` rather than lumping every caller under the proxy's address. One hop, not
   `true`, so the header cannot be spoofed to dodge the limit.
-- **Timeouts are shortened** to stay inside the function's `maxDuration` (30s in `vercel.json`),
-  so the driver reports a failure rather than the platform killing the request first.
 
 ### Known limitations
 
-- **Cold starts** add roughly a second before the first request of an idle period, and bcrypt at
-  cost 12 is a deliberate ~250 ms of CPU on top. Login feels slow on a cold instance.
+- **Cold starts** still cost roughly a second on the first request after an idle period, and
+  bcrypt at cost 12 is a deliberate ~250 ms of CPU on top. Fluid Compute reduces how often this
+  happens by reusing warm instances, but does not remove it.
 - **Vercel's Hobby tier is non-commercial** under their terms.
-- A **long-lived host** (Render, Railway, Fly) suits this architecture with no code changes and
-  none of the above caveats. The serverless path is additive, not a replacement.
+- **Push-to-deploy is not wired up.** The GitHub account that owns these repos is not connected as
+  a login method on the Vercel account, so deploys are manual (`vercel deploy --prod`) until it is.
 
 ## Roles
 
@@ -157,19 +173,17 @@ backend through the Vite dev proxy. Deployed on its own domain it needs the abso
 
 ```
 src/
+  index.ts                 process entry point — builds the app, connects, listens
+  createApp.ts             middleware + route wiring (deliberately not app.ts)
   config/env.ts            validated environment
-  db/connect.ts            mongoose connection, cached for serverless reuse
-  index.ts                 long-lived server entry (npm start)
-  serverless.ts            Vercel Function entry
+  db/connect.ts            mongoose connection, cached and reused per instance
   models/                  User, Note, Post — all indexes via schema.index()
   middleware/              authenticate, authorize, Zod validate, error handler,
                            MongoDB-backed rate limit store
   controllers/             auth, note, user (incl. both aggregations), post
   routes/                  route wiring
   scripts/                 seed, explain, smoke, indexes
-api/index.js               the file Vercel discovers; loads dist/serverless.js
-public/index.html          placeholder page at the deployment root
-vercel.json                routing, build env, function limits
+vercel.json                outputDirectory + build env
 docs/                      API.md, INDEXES.md (untracked — local reference)
 ```
 

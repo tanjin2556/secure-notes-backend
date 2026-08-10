@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import { createApp } from '../app.js';
+import { createApp } from '../createApp.js';
 import { User } from '../models/User.js';
 import { Note } from '../models/Note.js';
 import { Post } from '../models/Post.js';

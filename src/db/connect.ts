@@ -47,16 +47,18 @@ const cache: ConnectionCache = (globalWithCache.__secureNotesMongoose ??= {
 function connectionOptions(): mongoose.ConnectOptions {
   if (isServerless) {
     return {
-      // Concurrency comes from more instances, not a bigger pool per instance,
-      // so a single socket each is what keeps the cluster's cap in reach.
-      maxPoolSize: 1,
-      // The handler awaits the connection before serving, so buffering could
-      // only ever hide a dead socket until the function hits its time limit.
+      // Fluid Compute serves many concurrent requests from one instance, so a
+      // pool of 1 would serialise every query behind a single socket. This is
+      // small enough that a burst of instances still stays well inside an
+      // Atlas M0's 500-connection cap, but wide enough to overlap queries.
+      maxPoolSize: 5,
+      // The server connects before it listens, so buffering could only ever
+      // hide a dead socket instead of surfacing it.
       bufferCommands: false,
-      // Both must stay comfortably under the function's maxDuration, otherwise
-      // the platform kills the request before the driver reports anything.
-      serverSelectionTimeoutMS: 8000,
-      socketTimeoutMS: 20000,
+      // Short enough to fail a cold start quickly rather than sit through the
+      // platform's much longer request limit.
+      serverSelectionTimeoutMS: 10000,
+      socketTimeoutMS: 45000,
       retryWrites: true,
     };
   }

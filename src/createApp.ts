@@ -1,13 +1,18 @@
-import express from 'express';
+import express, { type Express } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import { apiRouter } from './routes/index.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { env, isServerless } from './config/env.js';
 
-export function createApp() {
-  const app = express();
-
+/**
+ * Applies every middleware and route to an existing Express instance.
+ *
+ * Taking the instance as an argument, rather than constructing it here, lets
+ * the process entry point own the `express()` call — which is what Vercel's
+ * Node entrypoint detection looks for (see the note in index.ts).
+ */
+export function configureApp(app: Express): Express {
   app.disable('x-powered-by');
 
   if (isServerless) {
@@ -34,4 +39,9 @@ export function createApp() {
   app.use(errorHandler);
 
   return app;
+}
+
+/** Convenience for tests and scripts that just want a ready-to-serve app. */
+export function createApp(): Express {
+  return configureApp(express());
 }
